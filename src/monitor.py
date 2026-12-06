@@ -1,7 +1,7 @@
 import logging
 from dotenv import load_dotenv
 from logging.handlers import RotatingFileHandler
-from os import path, getenv
+from os import getenv
 from json import loads as jsonload, JSONDecodeError
 from subprocess import run, TimeoutExpired
 from socket import create_connection
@@ -41,24 +41,49 @@ def convert_bps_to_Mbps(bytes_per_second):
     return bytes_per_second / 125000
 
 def run_speedtest():
-    run_args = ["speedtest", "--format=json", "--server-id=23968,40628,72004"]
-    if (not path.exists('../.config/ookla/speedtest-cli.json')):
-        run_args += ["--accept-license", "--accept-gdpr"]
-    try:
-        logger.info('Running speed test...')
-        output_bytes = run(
-                run_args, 
+    base_args = ["speedtest", "--format=json"]
+    if not path.exists("/opt/internet-speed/.config/ookla/speedtest-cli.json"):
+        base_args += ["--accept-license", "--accept-gdpr"]
+
+    output_bytes = None
+    # Prefer BT London, then try the alternatives only if Ookla cannot resolve
+    # or select the preceding server.
+    for server_id in ("72004", "40628", "23968"):
+        run_args = base_args + [f"--server-id={server_id}"]
+        try:
+            logger.info(f'Running speed test against Ookla server {server_id}...')
+            output_bytes = run(
+                run_args,
                 capture_output=True,
                 timeout=60,
                 check=True
             ).stdout
-        logger.debug(f"output_bytes: {output_bytes}")
-    except TimeoutExpired:
-        logger.error("Speedtest took too long.")
-        return {}
-    except Exception as err:
-        logger.error("Speedtest failed.")
-        logger.error(err.stderr)
+            logger.debug(f"output_bytes: {output_bytes}")
+            break
+        except TimeoutExpired:
+            logger.error(f"Speedtest against server {server_id} took too long.")
+            return {}
+        except Exception as err:
+            logger.error(f"Speedtest against server {server_id} failed: {err}")
+            stderr = getattr(err, "stderr", None)
+            if stderr:
+                stderr_text = stderr.decode(errors="replace") if isinstance(stderr, bytes) else str(stderr)
+                logger.error(stderr_text)
+                error_text = f"{err} {stderr_text}".lower()
+                if any(message in error_text for message in (
+                    "failed to resolve host name",
+                    "unable to resolve",
+                    "server not found",
+                    "server id not found",
+                    "server selection failed",
+                    "could not find server",
+                )):
+                    logger.warning(f"Ookla server {server_id} could not be resolved; trying the next configured server.")
+                    continue
+            return {}
+
+    if output_bytes is None:
+        logger.error("Speedtest failed against all configured servers.")
         return {}
     logger.info('Speedtest subprocess succeeded.')
     
