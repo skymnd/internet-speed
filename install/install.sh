@@ -1,6 +1,6 @@
 #!/bin/bash
 
-set -e
+set -euo pipefail
 
 # Set default env vars. 
 # (can be overridden here or by setting them 
@@ -19,13 +19,23 @@ sudo apt update
 sudo apt install -y curl git rsync python3.10-venv
 
 echo "Installing Ookla speedtest CLI..."
-curl -s https://packagecloud.io/install/repositories/ookla/speedtest-cli/script.deb.sh | sudo bash
+curl --fail --silent --show-error --location https://packagecloud.io/install/repositories/ookla/speedtest-cli/script.deb.sh | sudo bash
 sudo apt install -y speedtest
 
-echo "Downloading the latest repository..."
-REPO_DIR=$(mktemp -d /tmp/internet-speed-repo.XXXXXX)
-trap 'rm -rf "$REPO_DIR"' EXIT
-git clone --depth 1 https://github.com/skymnd/internet-speed.git "$REPO_DIR"
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+REPO_DIR=$(cd "$SCRIPT_DIR/.." && pwd)
+if [ -f "$REPO_DIR/requirements.txt" ] && [ -d "$REPO_DIR/src" ] && [ -d "$REPO_DIR/systemd" ]; then
+    echo "Using repository at $REPO_DIR..."
+else
+    echo "Downloading the latest repository..."
+    if [ -z "${REPOSITORY_URL:-}" ]; then
+        echo "REPOSITORY_URL must be set when install.sh is not run from a repository checkout" >&2
+        exit 1
+    fi
+    REPO_DIR=$(mktemp -d /tmp/internet-speed-repo.XXXXXX)
+    trap 'rm -rf "$REPO_DIR"' EXIT
+    git clone --depth 1 "$REPOSITORY_URL" "$REPO_DIR"
+fi
 
 echo "Creating internet-speed user..."
 if id "internet-speed" &>/dev/null; then

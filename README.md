@@ -57,6 +57,13 @@ sudo ./install/install.sh
 The update keeps the existing `.env` settings and virtual environment, then
 restarts the service with the updated code.
 
+The `Update Internet-Speed LXC` Gitea Actions workflow runs this update weekly
+on Sunday at 05:00 UTC and can also be started manually. Configure the
+`DEPLOY_HOST` and `REPOSITORY_URL` repository variables, plus the
+`SSH_PRIVATE_KEY` and `DEPLOY_KNOWN_HOSTS` repository secrets. Set
+`SSH_PRIVATE_KEY_PASSPHRASE` too if the key is encrypted. `REPOSITORY_URL` is
+the Git repository URL used by the workflow and installer.
+
 ## Troubleshooting and Logs
 
 The monitor writes its application logs to the file set by `LOGS_FILE_PATH`.

@@ -1,0 +1,286 @@
+---
+- name: Update Internet-Speed LXC
+  hosts: all
+  gather_facts: false
+
+  vars:
+    app_path: /opt/internet-speed
+    service_path: /etc/systemd/system/internet-speed.service
+    repository_path: "/tmp/internet-speed-update-{{ update_id }}/repo"
+    state_path: "/tmp/internet-speed-update-{{ update_id }}"
+    default_logs_file_path: /var/log/internet-speed/internet-speed.log
+
+  tasks:
+    - name: Validate required update variables
+      ansible.builtin.assert:
+        that:
+          - update_id is defined and update_id | string | length > 0
+          - repository_url is defined and repository_url | string | length > 0
+        fail_msg: Both update_id and repository_url must be supplied.
+
+    - name: Create temporary update state directory
+      block:
+        - name: Create state directory
+          ansible.builtin.file:
+            path: "{{ state_path }}"
+            state: directory
+            mode: "0700"
+
+        - name: Check current application directory
+          ansible.builtin.stat:
+            path: "{{ app_path }}"
+          become: true
+          register: app_stat
+
+        - name: Check current service unit
+          ansible.builtin.stat:
+            path: "{{ service_path }}"
+          become: true
+          register: service_stat
+
+        - name: Check current application configuration
+          ansible.builtin.stat:
+            path: "{{ app_path }}/.env"
+          become: true
+          register: env_stat
+
+        - name: Read configured log path
+          ansible.builtin.command:
+            argv:
+              - awk
+              - -F=
+              - >-
+                $1 == "LOGS_FILE_PATH" {
+                  value = $0
+                  sub(/^[^=]*=/, "", value)
+                  sub(/^[[:space:]]+/, "", value)
+                  sub(/[[:space:]]+$/, "", value)
+                  if (value ~ /^".*"$/ || value ~ /^'.*'$/)
+                    value = substr(value, 2, length(value) - 2)
+                  print value
+                  exit
+                }
+              - "{{ app_path }}/.env"
+          become: true
+          changed_when: false
+          register: configured_logs_path
+          when: env_stat.stat.exists
+
+        - name: Resolve current log path
+          ansible.builtin.set_fact:
+            configured_log_path: "{{ configured_logs_path.stdout | default('') | trim }}"
+
+        - name: Use the configured log path or default
+          ansible.builtin.set_fact:
+            logs_file_path: >-
+              {{ default_logs_file_path if not configured_log_path else
+                 (configured_log_path if configured_log_path.startswith('/') else app_path ~ '/' ~ configured_log_path) }}
+
+        - name: Check current application log
+          ansible.builtin.stat:
+            path: "{{ logs_file_path }}"
+          become: true
+          register: logs_stat
+
+        - name: Record current log line count
+          ansible.builtin.command:
+            argv:
+              - wc
+              - -l
+              - "{{ logs_file_path }}"
+          become: true
+          changed_when: false
+          register: previous_log_line_count
+          when: logs_stat.stat.exists
+
+        - name: Save log line count
+          ansible.builtin.set_fact:
+            previous_log_lines: "{{ (previous_log_line_count.stdout.split()[0] | int) if logs_stat.stat.exists else 0 }}"
+
+        - name: Record previous service state
+          ansible.builtin.service_facts:
+          become: true
+
+        - name: Save service state
+          ansible.builtin.set_fact:
+            previous_service: "{{ ansible_facts.services.get('internet-speed.service', {}) }}"
+            update_started: false
+            update_succeeded: false
+            rollback_completed: false
+
+        - name: Save whether service was active and enabled
+          ansible.builtin.set_fact:
+            service_was_active: "{{ previous_service.state | default('') == 'running' }}"
+            service_was_enabled: "{{ previous_service.status | default('') in ['enabled', 'enabled-runtime'] }}"
+
+        - name: Back up current application
+          ansible.builtin.copy:
+            src: "{{ app_path }}/"
+            dest: "{{ state_path }}/internet-speed/"
+            remote_src: true
+            mode: preserve
+          become: true
+          when: app_stat.stat.exists
+
+        - name: Back up current systemd unit
+          ansible.builtin.copy:
+            src: "{{ service_path }}"
+            dest: "{{ state_path }}/internet-speed.service"
+            remote_src: true
+            mode: preserve
+          become: true
+          when: service_stat.stat.exists
+
+      rescue:
+        - name: Remove incomplete backup state
+          ansible.builtin.file:
+            path: "{{ state_path }}"
+            state: absent
+          become: true
+
+        - name: Report backup failure
+          ansible.builtin.fail:
+            msg: Unable to prepare a backup; the existing service was not changed.
+
+    - name: Update and verify Internet-Speed
+      block:
+        - name: Clone latest deployment repository
+          ansible.builtin.git:
+            repo: "{{ repository_url }}"
+            dest: "{{ repository_path }}"
+            version: main
+            depth: 1
+            update: true
+            force: false
+
+        - name: Mark installation as started
+          ansible.builtin.set_fact:
+            update_started: true
+
+        - name: Run installer from latest checkout
+          ansible.builtin.command:
+            cmd: ./install/install.sh
+            chdir: "{{ repository_path }}"
+          environment:
+            REPOSITORY_URL: "{{ repository_url }}"
+
+        - name: Wait for service to become active
+          ansible.builtin.service_facts:
+          become: true
+          register: current_service_facts
+          until: current_service_facts.ansible_facts.services.get('internet-speed.service', {}).state | default('') == 'running'
+          retries: 10
+          delay: 3
+
+        - name: Wait for first speedtest and reachability cycle
+          ansible.builtin.wait_for:
+            path: "{{ logs_file_path }}"
+            search_regex: 'Finished DNS reachability checks\.'
+            timeout: 90
+          become: true
+
+        - name: Count current log lines
+          ansible.builtin.command:
+            argv:
+              - wc
+              - -l
+              - "{{ logs_file_path }}"
+          become: true
+          changed_when: false
+          register: current_log_line_count
+
+        - name: Set log scan start line, accounting for rotation
+          ansible.builtin.set_fact:
+            log_scan_start: "{{ (previous_log_lines | int) if (current_log_line_count.stdout.split()[0] | int) >= (previous_log_lines | int) else 0 }}"
+
+        - name: Check first cycle for logged errors
+          ansible.builtin.command:
+            argv:
+              - awk
+              - -v
+              - "baseline={{ log_scan_start }}"
+              - 'NR > baseline && / ERROR: / { print }'
+              - "{{ logs_file_path }}"
+          become: true
+          changed_when: false
+          failed_when: first_cycle_errors.stdout | length > 0
+          register: first_cycle_errors
+
+        - name: Mark update successful
+          ansible.builtin.set_fact:
+            update_succeeded: true
+
+      rescue:
+        - name: Restore previous application directory
+          block:
+            - name: Remove failed application directory
+              ansible.builtin.file:
+                path: "{{ app_path }}"
+                state: absent
+              become: true
+
+            - name: Restore backed up application directory
+              ansible.builtin.copy:
+                src: "{{ state_path }}/internet-speed/"
+                dest: "{{ app_path }}/"
+                remote_src: true
+                owner: internet-speed
+                group: internet-speed
+                mode: preserve
+              become: true
+              when: app_stat.stat.exists
+
+            - name: Restore backed up service unit
+              ansible.builtin.copy:
+                src: "{{ state_path }}/internet-speed.service"
+                dest: "{{ service_path }}"
+                remote_src: true
+                owner: root
+                group: root
+                mode: preserve
+              become: true
+              when: service_stat.stat.exists
+
+            - name: Remove service unit when none existed before
+              ansible.builtin.file:
+                path: "{{ service_path }}"
+                state: absent
+              become: true
+              when: not service_stat.stat.exists
+
+            - name: Reload systemd
+              ansible.builtin.systemd_service:
+                daemon_reload: true
+              become: true
+
+            - name: Restore service state
+              ansible.builtin.systemd_service:
+                name: internet-speed
+                enabled: "{{ service_was_enabled }}"
+                state: "{{ 'restarted' if service_was_active else 'stopped' }}"
+              become: true
+              when: service_stat.stat.exists
+
+            - name: Mark rollback completed
+              ansible.builtin.set_fact:
+                rollback_completed: true
+          when: update_started | default(false)
+
+        - name: Mark no-change failure as safely handled
+          ansible.builtin.set_fact:
+            rollback_completed: true
+          when: not (update_started | default(false))
+
+        - name: Fail update after rollback
+          ansible.builtin.fail:
+            msg: >-
+              Internet-Speed update failed. The previous application and service
+              state were restored when installation had started.
+
+      always:
+        - name: Remove temporary update and backup files
+          ansible.builtin.file:
+            path: "{{ state_path }}"
+            state: absent
+          become: true
+          when: update_succeeded | default(false) or rollback_completed | default(false)

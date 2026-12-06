@@ -1,0 +1,76 @@
+name: Update Internet-Speed LXC
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 5 * * 0'
+
+concurrency:
+  group: internet-speed-lxc-update
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    env:
+      DEPLOY_HOST: ${{ vars.DEPLOY_HOST }}
+      REPOSITORY_URL: ${{ vars.REPOSITORY_URL }}
+      UPDATE_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Configure SSH
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_PRIVATE_KEY_PASSPHRASE: ${{ secrets.SSH_PRIVATE_KEY_PASSPHRASE }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          if [ -z "$DEPLOY_HOST" ]; then
+            echo "Repository variable DEPLOY_HOST is required" >&2
+            exit 1
+          fi
+          if [ -z "$SSH_PRIVATE_KEY" ]; then
+            echo "Repository secret SSH_PRIVATE_KEY is required" >&2
+            exit 1
+          fi
+          if [ -z "$DEPLOY_KNOWN_HOSTS" ]; then
+            echo "Repository secret DEPLOY_KNOWN_HOSTS is required" >&2
+            exit 1
+          fi
+          if [ -z "$REPOSITORY_URL" ]; then
+            echo "Repository variable REPOSITORY_URL is required" >&2
+            exit 1
+          fi
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
+          if [ -n "$SSH_PRIVATE_KEY_PASSPHRASE" ]; then
+            cat > "$RUNNER_TEMP/ssh-askpass" <<'EOF'
+          #!/bin/sh
+          printf '%s\n' "$SSH_PRIVATE_KEY_PASSPHRASE"
+          EOF
+            chmod 700 "$RUNNER_TEMP/ssh-askpass"
+            export SSH_ASKPASS="$RUNNER_TEMP/ssh-askpass"
+            export SSH_ASKPASS_REQUIRE=force
+            export DISPLAY=:0
+            eval "$(ssh-agent -s)"
+            ssh-add ~/.ssh/id_ed25519 < /dev/null
+            printf 'SSH_AUTH_SOCK=%s\nSSH_AGENT_PID=%s\n' "$SSH_AUTH_SOCK" "$SSH_AGENT_PID" >> "$GITHUB_ENV"
+          fi
+
+      - name: Install Ansible
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes ansible
+
+      - name: Update and verify LXC
+        env:
+          UPDATE_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          ansible-playbook ansible/update.yml \
+            --inventory "${DEPLOY_HOST}," \
+            --user deploy \
+            --extra-vars "update_id=${UPDATE_ID} repository_url=${REPOSITORY_URL}"
