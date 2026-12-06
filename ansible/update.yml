@@ -49,7 +49,7 @@
             argv:
               - awk
               - -F=
-              - >-
+              - |
                 $1 == "LOGS_FILE_PATH" {
                   value = $0
                   sub(/^[^=]*=/, "", value)
@@ -75,27 +75,6 @@
             logs_file_path: >-
               {{ default_logs_file_path if not configured_log_path else
                  (configured_log_path if configured_log_path.startswith('/') else app_path ~ '/' ~ configured_log_path) }}
-
-        - name: Check current application log
-          ansible.builtin.stat:
-            path: "{{ logs_file_path }}"
-          become: true
-          register: logs_stat
-
-        - name: Record current log line count
-          ansible.builtin.command:
-            argv:
-              - wc
-              - -l
-              - "{{ logs_file_path }}"
-          become: true
-          changed_when: false
-          register: previous_log_line_count
-          when: logs_stat.stat.exists
-
-        - name: Save log line count
-          ansible.builtin.set_fact:
-            previous_log_lines: "{{ (previous_log_line_count.stdout.split()[0] | int) if logs_stat.stat.exists else 0 }}"
 
         - name: Record previous service state
           ansible.builtin.service_facts:
@@ -153,6 +132,14 @@
             update: true
             force: false
 
+        - name: Record update start timestamp
+          ansible.builtin.command:
+            argv:
+              - date
+              - "+%Y-%m-%d %H:%M:%S,%3N"
+          changed_when: false
+          register: update_start_timestamp
+
         - name: Mark installation as started
           ansible.builtin.set_fact:
             update_started: true
@@ -172,34 +159,43 @@
           retries: 10
           delay: 3
 
-        - name: Wait for first speedtest and reachability cycle
-          ansible.builtin.wait_for:
-            path: "{{ logs_file_path }}"
-            search_regex: 'Finished DNS reachability checks\.'
-            timeout: 90
-          become: true
-
-        - name: Count current log lines
-          ansible.builtin.command:
-            argv:
-              - wc
-              - -l
-              - "{{ logs_file_path }}"
-          become: true
-          changed_when: false
-          register: current_log_line_count
-
-        - name: Set log scan start line, accounting for rotation
-          ansible.builtin.set_fact:
-            log_scan_start: "{{ (previous_log_lines | int) if (current_log_line_count.stdout.split()[0] | int) >= (previous_log_lines | int) else 0 }}"
-
-        - name: Check first cycle for logged errors
+        - name: Wait for a new reachability cycle in the log
           ansible.builtin.command:
             argv:
               - awk
               - -v
-              - "baseline={{ log_scan_start }}"
-              - 'NR > baseline && / ERROR: / { print }'
+              - "started_at={{ update_start_timestamp.stdout }}"
+              - 'substr($0, 1, 23) > started_at && /Finished DNS reachability checks\./ { found = 1; exit } END { exit !found }'
+              - "{{ logs_file_path }}"
+          become: true
+          changed_when: false
+          register: reachability_log_check
+          until: reachability_log_check.rc == 0
+          retries: 30
+          delay: 3
+
+        - name: Check first cycle for unexpected logged errors
+          ansible.builtin.command:
+            argv:
+              - awk
+              - -v
+              - "started_at={{ update_start_timestamp.stdout }}"
+              - |
+                substr($0, 1, 23) > started_at && / ERROR: / {
+                  errors[NR] = $0
+                  if (/Too many requests received/) {
+                    rate_limit_timestamp = substr($0, 1, index($0, " ERROR: ") - 1)
+                  }
+                }
+                END {
+                  for (line = 1; line <= NR; line++) {
+                    if (line in errors &&
+                        (rate_limit_timestamp == "" ||
+                         substr(errors[line], 1, index(errors[line], " ERROR: ") - 1) != rate_limit_timestamp)) {
+                      print errors[line]
+                    }
+                  }
+                }
               - "{{ logs_file_path }}"
           become: true
           changed_when: false
