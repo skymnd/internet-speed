@@ -16,15 +16,16 @@ echo "Installing internet-speed monitor..."
 
 echo "Installing dependencies..."
 sudo apt update
-sudo apt install -y curl git python3.10-venv
+sudo apt install -y curl git rsync python3.10-venv
 
 echo "Installing Ookla speedtest CLI..."
 curl -s https://packagecloud.io/install/repositories/ookla/speedtest-cli/script.deb.sh | sudo bash
 sudo apt install -y speedtest
 
-echo "Cloning repository..."
-cd /tmp
-git clone https://github.com/skymnd/internet-speed.git internet-speed-repo
+echo "Downloading the latest repository..."
+REPO_DIR=$(mktemp -d /tmp/internet-speed-repo.XXXXXX)
+trap 'rm -rf "$REPO_DIR"' EXIT
+git clone --depth 1 https://github.com/skymnd/internet-speed.git "$REPO_DIR"
 
 echo "Creating internet-speed user..."
 if id "internet-speed" &>/dev/null; then
@@ -33,25 +34,37 @@ else
     sudo useradd --system --create-home --home-dir /opt/internet-speed --shell /bin/bash internet-speed
 fi
 
+echo "Stopping existing service, if present..."
+sudo systemctl stop internet-speed 2>/dev/null || true
+
 echo "Copying files to /opt/internet-speed..."
-sudo cp -r /tmp/internet-speed-repo/. /opt/internet-speed/
-sudo rm -rf /tmp/internet-speed-repo
+sudo mkdir -p /opt/internet-speed
+# Keep machine-specific configuration and the virtual environment across updates.
+sudo rsync -a --delete --exclude='/.env' --exclude='/venv/' "$REPO_DIR/" /opt/internet-speed/
 sudo chown -R internet-speed:internet-speed /opt/internet-speed
 
 echo "Setting up Python virtual environment..."
 cd /opt/internet-speed
-sudo -u internet-speed python3 -m venv venv
+if [ ! -x /opt/internet-speed/venv/bin/python ]; then
+    sudo -u internet-speed python3 -m venv /opt/internet-speed/venv
+fi
 sudo -u internet-speed /opt/internet-speed/venv/bin/pip install -r /opt/internet-speed/requirements.txt
 
 echo "Creating log directory at $LOGS_DIR..."
 sudo mkdir -p "$LOGS_DIR"
 sudo chown internet-speed:internet-speed "$LOGS_DIR"
 
-echo "Creating .env file..."
-sudo -u internet-speed touch /opt/internet-speed/.env
-echo "LOGS_FILE_PATH=$LOGS_FILE_PATH" | sudo tee -a /opt/internet-speed/.env > /dev/null
-echo "HTTP_DOMAINS=$HTTP_DOMAINS" | sudo tee -a /opt/internet-speed/.env > /dev/null
-echo "DNS_DOMAINS=$DNS_DOMAINS" | sudo tee -a /opt/internet-speed/.env > /dev/null
+if [ ! -f /opt/internet-speed/.env ]; then
+    echo "Creating .env file..."
+    sudo tee /opt/internet-speed/.env > /dev/null <<EOF
+LOGS_FILE_PATH=$LOGS_FILE_PATH
+HTTP_DOMAINS=$HTTP_DOMAINS
+DNS_DOMAINS=$DNS_DOMAINS
+EOF
+    sudo chown internet-speed:internet-speed /opt/internet-speed/.env
+else
+    echo "Keeping existing .env configuration..."
+fi
 
 echo "Installing systemd service..."
 sudo cp /opt/internet-speed/systemd/internet-speed.service.template /etc/systemd/system/internet-speed.service
@@ -59,6 +72,6 @@ sudo cp /opt/internet-speed/systemd/internet-speed.service.template /etc/systemd
 echo "Starting service..."
 sudo systemctl daemon-reload
 sudo systemctl enable internet-speed
-sudo systemctl start internet-speed
+sudo systemctl restart internet-speed
 
 echo "Installation complete!"

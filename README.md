@@ -46,6 +46,17 @@ sudo chmod +x install.sh
 ./install.sh
 ```
 
+## Update
+
+After pulling or downloading the latest repository, run the installer again
+from its directory to update the files, Python dependencies, and systemd
+service:
+```bash
+sudo ./install/install.sh
+```
+The update keeps the existing `.env` settings and virtual environment, then
+restarts the service with the updated code.
+
 ## Environment Variables
 
 | Variable | Default | Description |
