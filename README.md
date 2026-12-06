@@ -57,6 +57,27 @@ sudo ./install/install.sh
 The update keeps the existing `.env` settings and virtual environment, then
 restarts the service with the updated code.
 
+## Troubleshooting and Logs
+
+The monitor writes its application logs to the file set by `LOGS_FILE_PATH`.
+By default, this is `/var/log/internet-speed/internet-speed.log`. The log is
+rotated at 10 MB, with up to three older files retained alongside it. To view
+the latest entries:
+```bash
+sudo tail -f /var/log/internet-speed/internet-speed.log
+```
+
+For service startup errors or to check whether it is running, inspect systemd:
+```bash
+sudo systemctl status internet-speed
+sudo journalctl -u internet-speed -n 100 --no-pager
+```
+Follow new systemd messages with `sudo journalctl -u internet-speed -f`.
+
+If the service is running but metrics are unavailable, check that port 8000 is
+reachable and that Prometheus is scraping the service's IP and port. Speedtest,
+HTTP, and DNS check failures are recorded in the application log.
+
 ## Environment Variables
 
 | Variable | Default | Description |
