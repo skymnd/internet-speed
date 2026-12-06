@@ -159,7 +159,7 @@
 
         - name: Run installer from latest checkout
           ansible.builtin.command:
-            cmd: ./install/install.sh
+            cmd: bash ./install/install.sh
             chdir: "{{ repository_path }}"
           environment:
             REPOSITORY_URL: "{{ repository_url }}"
